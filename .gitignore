@@ -1,0 +1,23 @@
+# Secrets — never commit
+.env
+
+# SQLite database & write-ahead files
+*.db
+*.db-wal
+*.db-shm
+
+# Database snapshots (backup.py) and the Docker data volume
+backups/
+data/
+
+# Python
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+
+# EasyOCR model cache (downloaded at first run)
+.EasyOCR/
+
+# Crash dumps from the Git-Bash shell
+*.stackdump

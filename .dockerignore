@@ -1,0 +1,12 @@
+# Don't copy local dev cruft into the image.
+.venv/
+__pycache__/
+*.py[cod]
+.git/
+.EasyOCR/
+data/
+backups/
+*.db
+*.db-wal
+*.db-shm
+# NOTE: .env is intentionally NOT ignored so env_file works, but never commit it.

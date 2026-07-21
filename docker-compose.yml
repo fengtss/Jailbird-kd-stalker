@@ -1,0 +1,14 @@
+# Easiest way to run the bot on a server:
+#   docker compose up -d --build
+# It auto-restarts on crash/reboot and persists the database + OCR models.
+services:
+  bot:
+    build: .
+    restart: unless-stopped
+    env_file: .env            # DISCORD_TOKEN, SCRIM_CHANNEL_ID, etc.
+    volumes:
+      - ./data:/app/data                 # SQLite database + backups/ (survive restarts)
+      - easyocr-cache:/home/bot/.EasyOCR # downloaded OCR models (~100 MB)
+
+volumes:
+  easyocr-cache:

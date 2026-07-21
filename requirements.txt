@@ -1,0 +1,16 @@
+# Discord bot core (discord.py 2.x) — 2.5+ has explicit Python 3.14 fixes
+discord.py>=2.5.0,<3.0
+
+# Image handling & preprocessing (wheels available for Python 3.10–3.14)
+opencv-python-headless>=4.10.0
+numpy>=2.1.0
+Pillow>=11.0.0            # pulled in by easyocr; pinned here so it's explicit
+
+# OCR (pure-Python package; needs a recent torch/torchvision)
+# On a brand-new Python 3.14 install you may want to install PyTorch first:
+#   pip install torch torchvision --index-url https://download.pytorch.org/whl/cpu
+# (or the CUDA index if you have a GPU). Then install this file.
+easyocr>=1.7.2
+
+# Config / environment
+python-dotenv>=1.0.1
