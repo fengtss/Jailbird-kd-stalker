@@ -226,6 +226,15 @@ def _read_row(row: list[Detection]) -> tuple[list[tuple[float, int]],
             continue
         detection_name: tuple[float, str] | None = None
         for piece, x in _piece_positions(bbox, text.strip()):
+            # Fix common OCR digit confusions before matching
+            digitish = (
+                piece.replace("O", "0").replace("o", "0")
+                     .replace("l", "1").replace("I", "1").replace("|", "1")
+                     .replace("S", "5").replace("B", "8").replace("Z", "2")
+            )
+            if _DIGITS_RE.match(digitish):
+                numbers.append((x, int(digitish)))
+                continue
             if _DIGITS_RE.match(piece):
                 numbers.append((x, int(piece)))
                 continue
@@ -254,21 +263,28 @@ def _pick_username(names: list[tuple[float, str]], stat_left_x: float) -> str | 
 def row_to_entry(row: list[Detection]) -> ScoreEntry | None:
     """Fallback per-row parser (used when column clustering isn't available).
 
-    Takes the rightmost ``STAT_COLUMN_COUNT`` numbers as the stat block and
-    reads Kills/Deaths by their configured index. Works when every stat cell was
-    detected; the column-based :func:`parse_detections` is more robust to
-    dropped digits and is the primary path.
+    Prefers the rightmost 4 numbers as [Score, Kills, Deaths, Ping]. If only 3
+    trailing numbers are present (Ping often dropped), treats them as
+    [Score, Kills, Deaths].
     """
     numbers, names = _read_row(row)
-    if len(numbers) < config.STAT_COLUMN_COUNT:
+    if len(numbers) < 3:
         return None
 
-    numbers.sort(key=lambda n: n[0])                  # left -> right
-    stat_block = numbers[-config.STAT_COLUMN_COUNT:]  # [Score, Kills, Deaths, Ping]
-    kills = stat_block[config.KILLS_COLUMN_INDEX][1]
-    deaths = stat_block[config.DEATHS_COLUMN_INDEX][1]
+    numbers.sort(key=lambda n: n[0])  # left -> right
+    if len(numbers) >= config.STAT_COLUMN_COUNT:
+        stat_block = numbers[-config.STAT_COLUMN_COUNT:]  # Score,Kills,Deaths,Ping
+        kills = stat_block[config.KILLS_COLUMN_INDEX][1]
+        deaths = stat_block[config.DEATHS_COLUMN_INDEX][1]
+        score_x = stat_block[0][0]
+    else:
+        # 3 numbers: assume Score, Kills, Deaths (ping missing)
+        stat_block = numbers[-3:]
+        kills = stat_block[1][1]
+        deaths = stat_block[2][1]
+        score_x = stat_block[0][0]
 
-    username = _pick_username(names, stat_block[0][0])
+    username = _pick_username(names, score_x)
     if username is None:
         return None
     return ScoreEntry(username=username, kills=kills, deaths=deaths)
@@ -342,7 +358,7 @@ def parse_detections(detections: list[Detection]) -> ParseResult:
 
     # Keep only densely-populated columns — real stat columns have roughly one
     # number per player row, while OCR noise forms tiny 1–2 member clusters.
-    min_members = max(2, round(0.3 * len(rows)))
+    min_members = max(2, round(0.25 * len(rows)))
     populated = [c for c in columns if c[1] >= min_members]
 
     # Not enough structure to align columns — use the simpler per-row parser.
@@ -359,7 +375,7 @@ def parse_detections(detections: list[Detection]) -> ParseResult:
     kills_center = stat_centers[config.KILLS_COLUMN_INDEX]
     deaths_center = stat_centers[config.DEATHS_COLUMN_INDEX]
     score_center = stat_centers[0]
-    tol = median_h * 1.5
+    tol = median_h * 1.8
 
     def nearest(numbers: list[tuple[float, int]], center: float) -> int | None:
         cands = [(abs(x - center), v) for x, v in numbers if abs(x - center) <= tol]
@@ -401,11 +417,21 @@ class OCREngine:
             self._reader = easyocr.Reader(
                 config.OCR_LANGUAGES, gpu=config.OCR_USE_GPU, verbose=False
             )
+            log.info("EasyOCR ready.")
         return self._reader
 
+    def warmup(self) -> None:
+        """Load the model now so the first real screenshot is fast."""
+        self._ensure_reader()
+
     @staticmethod
-    def preprocess(image_bytes: bytes):
+    def preprocess(image_bytes: bytes, mode: str = "default"):
         """Decode and clean up a screenshot for OCR.
+
+        ``mode``:
+          - ``default`` — balanced (CLAHE + stretch + light sharpen)
+          - ``boost`` — stronger contrast for very dim Deaths/Ping columns
+          - ``sharp`` — extra unsharp mask for soft / compressed screenshots
 
         Returns a single-channel (grayscale) NumPy image. Raises ValueError if
         the bytes cannot be decoded as an image.
@@ -420,36 +446,40 @@ class OCREngine:
 
         gray = cv2.cvtColor(image, cv2.COLOR_BGR2GRAY)
 
-        # Upscale so glyphs are large enough to recognize (at least ~2x, and
-        # more for small screenshots). The dim Deaths column especially benefits.
+        # Mild denoise without blurring digits
+        gray = cv2.bilateralFilter(gray, d=5, sigmaColor=40, sigmaSpace=40)
+
+        # Upscale so glyphs are large enough. Target ~1800px on the long side.
         height, width = gray.shape[:2]
-        scale = max(2.0, 1600 / max(height, width))
+        target = 1800 if mode != "boost" else 2000
+        scale = max(2.0, target / max(height, width))
         gray = cv2.resize(gray, None, fx=scale, fy=scale,
                           interpolation=cv2.INTER_CUBIC)
 
-        # Percentile contrast stretch: maps the 2nd–98th percentile of pixel
-        # values to the full 0–255 range, lifting the low-contrast light-gray
-        # text off the dark scoreboard background without clipping outliers.
-        lo, hi = np.percentile(gray, 2), np.percentile(gray, 98)
+        # CLAHE: local contrast — critical for dim gray text on dark UI
+        clip = 3.0 if mode == "boost" else 2.0
+        clahe = cv2.createCLAHE(clipLimit=clip, tileGridSize=(8, 8))
+        gray = clahe.apply(gray)
+
+        # Percentile stretch to full range
+        lo_p, hi_p = (1, 99) if mode == "boost" else (2, 98)
+        lo, hi = np.percentile(gray, lo_p), np.percentile(gray, hi_p)
         stretched = np.clip((gray - lo) * 255.0 / max(1.0, hi - lo), 0, 255)
-        return stretched.astype(np.uint8)
+        out = stretched.astype(np.uint8)
 
-    def extract(self, image_bytes: bytes) -> OCRResult:
-        """Run the full OCR pipeline on raw image bytes.
+        # Light sharpen (unsharp mask)
+        blur = cv2.GaussianBlur(out, (0, 0), sigmaX=1.0)
+        amount = 1.6 if mode in ("sharp", "boost") else 1.2
+        out = cv2.addWeighted(out, amount, blur, 1.0 - amount, 0)
+        return out
 
-        Blocking — call via ``asyncio.to_thread`` from async code.
-        """
-        processed = self.preprocess(image_bytes)
+    def _run_pass(self, image_bytes: bytes, mode: str) -> OCRResult:
+        """One preprocess + EasyOCR + parse pass."""
+        processed = self.preprocess(image_bytes, mode=mode)
         reader = self._ensure_reader()
-
-        # detail=1 returns bounding boxes; paragraph=False keeps rows separate.
-        # Tuned params (config.OCR_READTEXT_PARAMS) recover faint digits.
         detections: list[Detection] = reader.readtext(
             processed, detail=1, paragraph=False, **config.OCR_READTEXT_PARAMS
         )
-
-        # Column-aligned parsing (robust to dropped digits), then de-dup any
-        # repeated username (usually a misread row).
         parsed = parse_detections(detections)
         entries: list[ScoreEntry] = []
         seen: set[str] = set()
@@ -457,8 +487,6 @@ class OCREngine:
         for entry in parsed.entries:
             key = entry.username.lower()
             if key in seen:
-                # Two rows read as the same name: one of them is a real player
-                # whose name was misread, so this is a lost row, not a no-op.
                 dropped.append(DroppedRow(
                     reason="duplicate_name",
                     text=f"{entry.username} {entry.kills} {entry.deaths}",
@@ -466,19 +494,56 @@ class OCREngine:
                 continue
             seen.add(key)
             entries.append(entry)
-
-        raw_fragments = [text for _bbox, text, _conf in detections]
-        if dropped:
-            log.warning(
-                "OCR extracted %d player rows from %d fragments, but LOST %d "
-                "row(s): %s", len(entries), len(detections), len(dropped),
-                "; ".join(f"[{d.reason}] {d.text!r}" for d in dropped),
-            )
-        else:
-            log.info("OCR extracted %d player rows from %d fragments",
-                     len(entries), len(detections))
+        raw_fragments = [t for _b, t, _c in detections]
         return OCRResult(entries=entries, raw_fragments=raw_fragments,
                          dropped=dropped)
+
+    def extract(self, image_bytes: bytes) -> OCRResult:
+        """Run the full OCR pipeline on raw image bytes.
+
+        Tries a default pass first. If too many rows look incomplete, retries
+        with a stronger contrast pass and keeps the better result.
+
+        Blocking — call via ``asyncio.to_thread`` from async code.
+        """
+        from utils.images import maybe_downscale
+        image_bytes = maybe_downscale(
+            image_bytes, max_side=getattr(config, "OCR_MAX_SIDE", 2400)
+        )
+
+        primary = self._run_pass(image_bytes, "default")
+
+        # If we lost rows or got a thin board, try a boost pass
+        needs_retry = (
+            len(primary.dropped) >= 2
+            or (len(primary.entries) > 0 and len(primary.dropped) >= 1)
+            or len(primary.entries) < 4
+        )
+        if needs_retry:
+            boosted = self._run_pass(image_bytes, "boost")
+            # Prefer the pass with more complete player rows
+            score = lambda r: len(r.entries) * 10 - len(r.dropped)
+            if score(boosted) > score(primary):
+                log.info(
+                    "OCR boost pass won (%d entries, %d dropped) over default "
+                    "(%d entries, %d dropped)",
+                    len(boosted.entries), len(boosted.dropped),
+                    len(primary.entries), len(primary.dropped),
+                )
+                primary = boosted
+
+        if primary.dropped:
+            log.warning(
+                "OCR extracted %d player rows, LOST %d row(s): %s",
+                len(primary.entries), len(primary.dropped),
+                "; ".join(f"[{d.reason}] {d.text!r}" for d in primary.dropped),
+            )
+        else:
+            log.info(
+                "OCR extracted %d player rows from %d fragments",
+                len(primary.entries), len(primary.raw_fragments),
+            )
+        return primary
 
 
 # A single shared engine instance for the whole process.

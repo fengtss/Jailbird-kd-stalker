@@ -105,7 +105,7 @@ OCR_LANGUAGES: list[str] = ["en"]
 
 #: Detections below this confidence are discarded (drops garbage from icons
 #: like the platform/monitor glyph and the ≡ row-menu button).
-MIN_OCR_CONFIDENCE: float = 0.30
+MIN_OCR_CONFIDENCE: float = 0.22
 
 #: Max screenshots OCR'd at once. EasyOCR is CPU-bound and a single reader is
 #: safest used serially, so bursts of uploads queue instead of thrashing the
@@ -116,11 +116,13 @@ OCR_MAX_CONCURRENCY: int = int(os.getenv("OCR_MAX_CONCURRENCY", "1"))
 #: (the dim Deaths column on the Jailbird scoreboard); the contrast options help
 #: on the dark UI. Tuned against real scoreboards — change with care.
 OCR_READTEXT_PARAMS: dict = {
-    "text_threshold": 0.4,
-    "low_text": 0.2,
-    "mag_ratio": 1.5,
+    "text_threshold": 0.35,   # lower = catch fainter text
+    "low_text": 0.15,
+    "mag_ratio": 1.8,         # higher internal upscale for small glyphs
     "contrast_ths": 0.05,
-    "adjust_contrast": 0.7,
+    "adjust_contrast": 0.8,
+    "width_ths": 0.6,         # allow tighter box merging
+    "height_ths": 0.6,
 }
 
 # --- Scoreboard column layout (Roblox Jailbird) -----------------------------
@@ -159,6 +161,16 @@ GANG_TAGS: list[str] = [
 
 #: Attachments larger than this (bytes) are rejected before download (8 MB).
 MAX_IMAGE_BYTES: int = 8 * 1024 * 1024
+
+#: Max scoreboard uploads per user inside SUBMISSION_RATE_WINDOW_SECONDS.
+#: Stops OCR spam without hurting real scrims (6 / 2 min is generous).
+SUBMISSION_RATE_LIMIT: int = int(os.getenv("SUBMISSION_RATE_LIMIT", "6"))
+SUBMISSION_RATE_WINDOW_SECONDS: float = _env_number("SUBMISSION_RATE_WINDOW_SECONDS", 120.0)
+
+#: Downscale screenshots whose longest side exceeds this (pixels) before OCR.
+#: Large 4K captures are slow and don't improve text accuracy on scoreboards.
+OCR_MAX_SIDE: int = int(_env_number("OCR_MAX_SIDE", 2200))
+
 
 #: Accepted image content-types for /submit attachments.
 ALLOWED_CONTENT_TYPES: set[str] = {

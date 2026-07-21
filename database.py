@@ -172,8 +172,14 @@ class Database:
         # connection to different worker threads; the lock serializes access.
         self._conn = sqlite3.connect(self._path, check_same_thread=False)
         self._conn.row_factory = sqlite3.Row
+        # WAL + reasonable durability: safe on crash, fast under load
         self._conn.execute("PRAGMA journal_mode=WAL;")
+        self._conn.execute("PRAGMA synchronous=NORMAL;")
         self._conn.execute("PRAGMA foreign_keys=ON;")
+        self._conn.execute("PRAGMA temp_store=MEMORY;")
+        # ~64MB page cache — keeps large rosters/leaderboards snappy
+        self._conn.execute("PRAGMA cache_size=-65536;")
+        self._conn.execute("PRAGMA mmap_size=268435456;")  # 256MB mmap when OS allows
         self._lock = threading.Lock()
         self._create_schema()
 
@@ -206,10 +212,16 @@ class Database:
                 -- (IF NOT EXISTS) and keep queries fast as the roster grows.
                 CREATE INDEX IF NOT EXISTS idx_players_discord_id
                     ON players(discord_id);
+                CREATE INDEX IF NOT EXISTS idx_players_kdr
+                    ON players(kdr DESC, kills DESC);
+                CREATE INDEX IF NOT EXISTS idx_players_matches
+                    ON players(matches);
                 CREATE INDEX IF NOT EXISTS idx_submissions_image_hash
                     ON submissions(image_hash);
                 CREATE INDEX IF NOT EXISTS idx_submissions_submitter
                     ON submissions(submitter_id);
+                CREATE INDEX IF NOT EXISTS idx_submissions_created
+                    ON submissions(created_at DESC);
                 """
             )
 
@@ -293,6 +305,47 @@ class Database:
             entries=entries,
         )
 
+    def _rollback_submission_row(self, record: SubmissionRecord) -> None:
+        """Apply the inverse of a submission to player totals (caller holds lock)."""
+        for entry in record.entries:
+            key = normalize_key(entry["username"])
+            existing = self._conn.execute(
+                "SELECT kills, deaths, matches, discord_id FROM players "
+                "WHERE roblox_key = ?",
+                (key,),
+            ).fetchone()
+            if existing is None:
+                continue
+            total_k = max(0, existing["kills"] - int(entry["kills"]))
+            total_d = max(0, existing["deaths"] - int(entry["deaths"]))
+            matches = max(0, existing["matches"] - 1)
+            if matches == 0 and existing["discord_id"] is None:
+                self._conn.execute(
+                    "DELETE FROM players WHERE roblox_key = ?", (key,)
+                )
+            elif matches == 0:
+                self._conn.execute(
+                    """
+                    UPDATE players
+                    SET kills = 0, deaths = 0, matches = 0, kdr = 0
+                    WHERE roblox_key = ?
+                    """,
+                    (key,),
+                )
+            else:
+                self._conn.execute(
+                    """
+                    UPDATE players
+                    SET kills = ?, deaths = ?, matches = ?, kdr = ?
+                    WHERE roblox_key = ?
+                    """,
+                    (total_k, total_d, matches,
+                     compute_kdr(total_k, total_d), key),
+                )
+        self._conn.execute(
+            "DELETE FROM submissions WHERE id = ?", (record.id,)
+        )
+
     def _undo_last_sync(
         self, submitter_id: str | None
     ) -> SubmissionRecord | None:
@@ -310,51 +363,25 @@ class Database:
                 ).fetchone()
             if row is None:
                 return None
-
             record = self._row_to_submission(row)
-            for entry in record.entries:
-                key = normalize_key(entry["username"])
-                existing = self._conn.execute(
-                    "SELECT kills, deaths, matches, discord_id FROM players "
-                    "WHERE roblox_key = ?",
-                    (key,),
-                ).fetchone()
-                if existing is None:
-                    continue
-                total_k = max(0, existing["kills"] - int(entry["kills"]))
-                total_d = max(0, existing["deaths"] - int(entry["deaths"]))
-                matches = max(0, existing["matches"] - 1)
-                if matches == 0 and existing["discord_id"] is None:
-                    # No remaining matches and nothing else to preserve — drop
-                    # the player entirely.
-                    self._conn.execute(
-                        "DELETE FROM players WHERE roblox_key = ?", (key,)
-                    )
-                elif matches == 0:
-                    # Keep the row so the Discord link survives an undo; it
-                    # reverts to the same 0-match state as a pre-registration.
-                    self._conn.execute(
-                        """
-                        UPDATE players
-                        SET kills = 0, deaths = 0, matches = 0, kdr = 0
-                        WHERE roblox_key = ?
-                        """,
-                        (key,),
-                    )
-                else:
-                    self._conn.execute(
-                        """
-                        UPDATE players
-                        SET kills = ?, deaths = ?, matches = ?, kdr = ?
-                        WHERE roblox_key = ?
-                        """,
-                        (total_k, total_d, matches,
-                         compute_kdr(total_k, total_d), key),
-                    )
+            self._rollback_submission_row(record)
+        return record
 
-            self._conn.execute(
-                "DELETE FROM submissions WHERE id = ?", (record.id,)
-            )
+    def _undo_by_id_sync(
+        self, submission_id: int, submitter_id: str | None
+    ) -> SubmissionRecord | None:
+        """Reverse a specific submission by id (optional submitter ownership check)."""
+        with self._lock, self._conn:
+            row = self._conn.execute(
+                "SELECT * FROM submissions WHERE id = ?",
+                (int(submission_id),),
+            ).fetchone()
+            if row is None:
+                return None
+            record = self._row_to_submission(row)
+            if submitter_id is not None and record.submitter_id != submitter_id:
+                return None  # not owned
+            self._rollback_submission_row(record)
         return record
 
     def _get_player_sync(self, username: str) -> PlayerStats | None:
@@ -827,27 +854,36 @@ class Database:
         Accounts nobody has linked are left off entirely. Most of them are OCR
         misread stubs rather than people, so ranking them alongside real
         players would be noise at best and misleading at worst.
+
+        No hard ceiling on total matches stored — ``limit`` only controls how
+        many *rows are returned*, not how many the database can hold.
         """
+        limit = max(1, min(int(limit), 100_000))
+        min_matches = max(0, int(min_matches))
+
         with self._lock:
-            rows = self._conn.execute("SELECT * FROM players").fetchall()
-        players = [self._row_to_player(r) for r in rows]
+            # Only load what we need: linked for ranking, unlinked count for footer
+            linked_rows = self._conn.execute(
+                "SELECT * FROM players WHERE discord_id IS NOT NULL"
+            ).fetchall()
+            held_back = self._conn.execute(
+                """
+                SELECT COUNT(*) AS n FROM players
+                WHERE discord_id IS NULL AND matches >= ?
+                """,
+                (min_matches,),
+            ).fetchone()["n"]
 
         groups: dict[str, list[PlayerStats]] = {}
-        held_back = 0
-        for p in players:
-            if p.discord_id is None:
-                # Count only those that would otherwise have qualified, so the
-                # number means "this many real rows are missing from the board".
-                if p.matches >= min_matches:
-                    held_back += 1
-                continue
-            groups.setdefault(p.discord_id, []).append(p)
+        for r in linked_rows:
+            p = self._row_to_player(r)
+            groups.setdefault(p.discord_id, []).append(p)  # type: ignore[arg-type]
 
         entries = [AggregateStats.from_players(g) for g in groups.values()]
         entries = [e for e in entries if e.matches >= min_matches]
         entries.sort(key=lambda e: (-e.kdr, -e.kills))
         return LeaderboardPage(
-            entries=entries[:limit], unlinked_held_back=held_back
+            entries=entries[:limit], unlinked_held_back=int(held_back)
         )
 
     def _submission_rosters_sync(self) -> list[set[str]]:
@@ -869,6 +905,60 @@ class Database:
                 "SELECT * FROM players ORDER BY kdr DESC, kills DESC"
             ).fetchall()
         return [self._row_to_player(r) for r in rows]
+
+    def _recent_submissions_sync(self, limit: int = 10) -> list[SubmissionRecord]:
+        limit = max(1, min(100, int(limit)))
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT * FROM submissions ORDER BY id DESC LIMIT ?",
+                (limit,),
+            ).fetchall()
+        return [self._row_to_submission(r) for r in rows]
+
+    def _get_submission_sync(self, submission_id: int) -> SubmissionRecord | None:
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT * FROM submissions WHERE id = ?",
+                (int(submission_id),),
+            ).fetchone()
+        return self._row_to_submission(row) if row else None
+
+    def _count_stats_sync(self) -> dict[str, int]:
+        """Quick totals for presence / /server overview."""
+        with self._lock:
+            players = self._conn.execute(
+                "SELECT COUNT(*) AS n FROM players"
+            ).fetchone()["n"]
+            linked = self._conn.execute(
+                "SELECT COUNT(*) AS n FROM players WHERE discord_id IS NOT NULL"
+            ).fetchone()["n"]
+            matches = self._conn.execute(
+                "SELECT COUNT(*) AS n FROM submissions"
+            ).fetchone()["n"]
+            kills = self._conn.execute(
+                "SELECT COALESCE(SUM(kills), 0) AS n FROM players"
+            ).fetchone()["n"]
+        return {
+            "players": int(players),
+            "linked": int(linked),
+            "matches": int(matches),
+            "kills": int(kills),
+        }
+
+    def _rank_for_discord_sync(self, discord_id: str, min_matches: int = 1) -> int | None:
+        """1-based KDR rank among linked players (no hard cap on roster size)."""
+        page = self._grouped_leaderboard_sync(limit=100_000, min_matches=min_matches)
+        for i, e in enumerate(page.entries):
+            if e.discord_id == discord_id:
+                return i + 1
+        return None
+
+    def _submission_count_sync(self) -> int:
+        with self._lock:
+            return int(
+                self._conn.execute("SELECT COUNT(*) AS n FROM submissions")
+                .fetchone()["n"]
+            )
 
     # -- row mappers ---------------------------------------------------------
 
@@ -923,6 +1013,18 @@ class Database:
     ) -> SubmissionRecord | None:
         """Reverse the latest submission, returning what was undone (or None)."""
         return await asyncio.to_thread(self._undo_last_sync, submitter_id)
+
+    async def undo_by_id(
+        self, submission_id: int, submitter_id: str | None = None
+    ) -> SubmissionRecord | None:
+        """Reverse a specific submission by id.
+
+        If ``submitter_id`` is set, only undoes when that user submitted it.
+        Returns None if missing or not owned.
+        """
+        return await asyncio.to_thread(
+            self._undo_by_id_sync, submission_id, submitter_id
+        )
 
     async def get_player(self, username: str) -> PlayerStats | None:
         """Fetch a single player's cumulative stats by username."""
@@ -1029,6 +1131,30 @@ class Database:
     async def all_players(self) -> list[PlayerStats]:
         """Every player row, for /export."""
         return await asyncio.to_thread(self._all_players_sync)
+
+    async def recent_submissions(self, limit: int = 10) -> list[SubmissionRecord]:
+        """Most recent scoreboard submissions (newest first)."""
+        return await asyncio.to_thread(self._recent_submissions_sync, limit)
+
+    async def get_submission(self, submission_id: int) -> SubmissionRecord | None:
+        """Fetch one submission by id, or None if it doesn't exist."""
+        return await asyncio.to_thread(self._get_submission_sync, submission_id)
+
+    async def count_stats(self) -> dict[str, int]:
+        """Aggregate counts for presence and overview."""
+        return await asyncio.to_thread(self._count_stats_sync)
+
+    async def rank_for_discord(
+        self, discord_id: str, min_matches: int = 1
+    ) -> int | None:
+        """1-based leaderboard rank for a Discord user, or None if unranked."""
+        return await asyncio.to_thread(
+            self._rank_for_discord_sync, discord_id, min_matches
+        )
+
+    async def submission_count(self) -> int:
+        """Total number of recorded scoreboards (no upper limit)."""
+        return await asyncio.to_thread(self._submission_count_sync)
 
     def close(self) -> None:
         """Close the underlying connection (call on shutdown)."""

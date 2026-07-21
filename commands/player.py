@@ -74,7 +74,7 @@ class PlayerCog(commands.Cog):
                 ephemeral=True,
             )
             return
-        await interaction.followup.send(embed=self._embed_for(target, players))
+        await interaction.followup.send(embed=await self._embed_for(target, players))
 
     async def _by_username(
         self, interaction: discord.Interaction, username: str
@@ -121,16 +121,21 @@ class PlayerCog(commands.Cog):
         except ValueError:
             return None
 
-    @staticmethod
-    def _embed_for(
-        target: discord.abc.User, players: list[PlayerStats]
+    async def _rank_for(self, discord_id: str) -> int | None:
+        """1-based KDR rank among linked players, or None if unranked."""
+        return await self.bot.db.rank_for_discord(discord_id, min_matches=1)
+
+    async def _embed_for(
+        self, target: discord.abc.User, players: list[PlayerStats]
     ) -> discord.Embed:
-        # A single account doesn't need a breakdown of itself.
+        rank = await self._rank_for(str(target.id))
         if len(players) == 1:
-            embed = build_player_embed(players[0])
+            embed = build_player_embed(players[0], rank=rank)
             embed.description = f"{target.mention} — **{players[0].display_name}**"
             return embed
-        return build_aggregate_embed(target, AggregateStats.from_players(players))
+        return build_aggregate_embed(
+            target, AggregateStats.from_players(players), rank=rank
+        )
 
 
 async def setup(bot: commands.Bot) -> None:

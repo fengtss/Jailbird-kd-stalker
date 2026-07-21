@@ -1,15 +1,5 @@
 """
-/players — list every Roblox username the bot has recorded stats for.
-
-/leaderboard only shows the top N by KDR, and /export hands back a CSV you have
-to download and open. This is the quick "what names does the bot actually know?"
-lookup — the one you want before running /link, /rename, or /adjust, all of
-which need a username spelled exactly as the scoreboard was read.
-
-Listed A–Z rather than by rank, so OCR misreads of the same player sit next to
-each other ("Asto" beside "Astro") and are easy to spot.
-
-Replies are ephemeral: a 50-line roster would drown the scrim channel.
+/players — A–Z roster of every recorded username, with pagination.
 """
 
 from __future__ import annotations
@@ -18,7 +8,8 @@ import discord
 from discord import app_commands
 from discord.ext import commands
 
-from utils import build_players_embed
+from utils import theme
+from utils.pagination import EmbedPaginator, chunk_list
 
 
 class PlayersCog(commands.Cog):
@@ -43,7 +34,7 @@ class PlayersCog(commands.Cog):
         search: str | None = None,
         linked: app_commands.Choice[str] | None = None,
     ) -> None:
-        await interaction.response.defer(thinking=True, ephemeral=True)
+        await interaction.response.defer(thinking=True)
 
         players = await self.bot.db.all_players()
 
@@ -52,15 +43,60 @@ class PlayersCog(commands.Cog):
             players = [p for p in players if needle in p.display_name.lower()]
         if linked is not None:
             want_linked = linked.value == "yes"
-            players = [p for p in players
-                       if (p.discord_id is not None) == want_linked]
+            players = [
+                p for p in players
+                if (p.discord_id is not None) == want_linked
+            ]
 
-        # A–Z, case-insensitively, so misread pairs end up adjacent.
         players.sort(key=lambda p: p.display_name.lower())
 
-        await interaction.followup.send(
-            embed=build_players_embed(players, search), ephemeral=True
-        )
+        if not players:
+            embed = discord.Embed(
+                title="📋 Registered players",
+                description=(
+                    f"No usernames match **{search}**."
+                    if search else "No players recorded yet."
+                ),
+                color=theme.BLURPLE,
+            )
+            await interaction.followup.send(embed=embed, ephemeral=False)
+            return
+
+        per_page = 25
+        chunks = chunk_list(players, per_page)
+        embeds: list[discord.Embed] = []
+
+        for i, chunk in enumerate(chunks):
+            width = min(20, max(len(p.display_name) for p in chunk))
+            lines = [
+                f"{p.display_name[:20]:<{width}} {p.matches:>3}m"
+                f"{' 🔗' if p.discord_id else ''}"
+                for p in chunk
+            ]
+            title = f"📋 Registered players ({len(players)})"
+            if search:
+                title = f"📋 Players matching “{search}” ({len(players)})"
+
+            embed = discord.Embed(
+                title=title,
+                description="```\n" + "\n".join(lines) + "\n```",
+                color=theme.BLURPLE,
+            )
+            embed.set_footer(
+                text=(
+                    f"Page {i + 1}/{len(chunks)} · "
+                    "🔗 = linked · Nm = matches"
+                )
+            )
+            embeds.append(embed)
+
+        if len(embeds) == 1:
+            await interaction.followup.send(embed=embeds[0], ephemeral=False)
+        else:
+            view = EmbedPaginator(embeds, author_id=interaction.user.id)
+            await interaction.followup.send(
+                embed=view.current(), view=view, ephemeral=False
+            )
 
 
 async def setup(bot: commands.Bot) -> None:

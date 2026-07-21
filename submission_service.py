@@ -35,6 +35,8 @@ class SubmitStatus(Enum):
     DUPLICATE = auto()      # already submitted; stats unchanged
     NO_PLAYERS = auto()     # OCR found no valid player rows
     DECODE_ERROR = auto()   # bytes weren't a decodable image
+    INVALID_IMAGE = auto()  # magic bytes don't look like an image
+    RATE_LIMITED = auto()   # too many submissions from this user
     OCR_ERROR = auto()      # the pipeline raised unexpectedly
     DB_ERROR = auto()       # persistence failed
 
@@ -75,6 +77,12 @@ async def process_image_submission(
     produce the same data hash, which is likelier than it sounds when rows get
     dropped and only a few players are read.
     """
+    from utils.images import looks_like_image
+
+    # --- Fast rejects ------------------------------------------------------
+    if not looks_like_image(image_bytes):
+        return ProcessResult(SubmitStatus.INVALID_IMAGE)
+
     # --- OCR (blocking -> worker thread, serialized by the semaphore) ------
     try:
         async with _OCR_SEMAPHORE:

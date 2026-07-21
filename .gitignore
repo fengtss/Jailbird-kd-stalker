@@ -6,18 +6,45 @@
 *.db-wal
 *.db-shm
 
-# Database snapshots (backup.py) and the Docker data volume
+# Database snapshots and Docker data
 backups/
 data/
 
-# Python
-__pycache__/
-*.py[cod]
+# Python virtual environments (HUGE)
 .venv/
 venv/
+env/
 
-# EasyOCR model cache (downloaded at first run)
+# Python cache
+__pycache__/
+*.py[cod]
+*.pyc
+*.pyo
+*.pyd
+
+# EasyOCR model cache
 .EasyOCR/
 
-# Crash dumps from the Git-Bash shell
+# Windows junk
+Thumbs.db
+ehthumbs.db
+Desktop.ini
+$RECYCLE.BIN/
 *.stackdump
+
+# macOS junk
+.DS_Store
+.AppleDouble
+.LSOverride
+Icon
+._*
+
+# Logs
+*.log
+logs/
+
+# IDE files
+.vscode/
+.idea/
+*.swp
+*.swo

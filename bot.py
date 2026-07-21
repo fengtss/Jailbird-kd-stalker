@@ -11,6 +11,11 @@ from __future__ import annotations
 
 import logging
 import sys
+import warnings
+
+# Quiet noisy PyTorch/EasyOCR deprecation spam in the console
+warnings.filterwarnings("ignore", message=".*torch.quantize_per_tensor.*")
+warnings.filterwarnings("ignore", category=UserWarning, module="torch")
 
 import discord
 from discord.ext import commands
@@ -100,6 +105,16 @@ class JailbirdBot(commands.Bot):
             except Exception:
                 log.exception("Failed to load extension: %s", extension)
 
+        # Warm OCR in the background so the first scoreboard is fast
+        import asyncio
+        async def _warmup_ocr():
+            try:
+                from ocr import engine
+                await asyncio.to_thread(engine.warmup)
+            except Exception:
+                log.exception("OCR warmup failed (will load on first image)")
+        asyncio.create_task(_warmup_ocr())
+
         # If a guild is explicitly configured, sync now for instant commands.
         # Otherwise we defer to on_ready, where we can auto-detect the guild
         # from the scrim channel (still instant, no config needed).
@@ -116,11 +131,16 @@ class JailbirdBot(commands.Bot):
         log.info("In %d server(s): %s", len(self.guilds),
                  ", ".join(g.name for g in self.guilds) or "(none)")
 
-        # Friendly presence so the bot looks alive in the member list.
+        # Friendly presence — include live match count when available
+        try:
+            stats = await self.db.count_stats()
+            name = f"{stats['matches']} matches · scrim boards"
+        except Exception:
+            name = "scrim scoreboards"
         await self.change_presence(
             activity=discord.Activity(
                 type=discord.ActivityType.watching,
-                name="scrim scoreboards",
+                name=name,
             )
         )
 
@@ -218,6 +238,43 @@ class JailbirdBot(commands.Bot):
         """Ensure the database connection is closed on shutdown."""
         self.db.close()
         await super().close()
+
+    async def on_app_command_error(
+        self,
+        interaction: discord.Interaction,
+        error: discord.app_commands.AppCommandError,
+    ) -> None:
+        """Friendly errors instead of silent failures."""
+        from discord import app_commands as ac
+
+        # Unwrap
+        if isinstance(error, ac.CommandInvokeError) and error.__cause__:
+            err = error.__cause__
+        else:
+            err = error
+
+        if isinstance(error, ac.CommandOnCooldown):
+            msg = f"⏳ Slow down — try again in **{error.retry_after:.0f}s**."
+        elif isinstance(error, ac.MissingPermissions):
+            msg = "🔒 You don't have permission to use that command."
+        elif isinstance(error, ac.CheckFailure):
+            # Maintenance gate already replied
+            return
+        elif isinstance(err, discord.NotFound) and getattr(err, "code", None) == 10062:
+            # Unknown interaction — too late to reply
+            log.warning("Interaction expired before reply")
+            return
+        else:
+            log.exception("App command error in %s", getattr(interaction.command, "name", "?"))
+            msg = "❌ Something went wrong running that command. Try again."
+
+        try:
+            if interaction.response.is_done():
+                await interaction.followup.send(msg, ephemeral=True)
+            else:
+                await interaction.response.send_message(msg, ephemeral=True)
+        except Exception:
+            pass
 
 
 def main() -> None:

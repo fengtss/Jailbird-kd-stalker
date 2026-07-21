@@ -32,6 +32,7 @@ class DuplicatesCog(commands.Cog):
                     "(more suggestions, more false alarms). Default 2.",
     )
     @app_commands.checks.has_permissions(manage_guild=True)
+    @app_commands.checks.cooldown(1, 15.0)
     async def duplicates(
         self,
         interaction: discord.Interaction,

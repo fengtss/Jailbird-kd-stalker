@@ -14,6 +14,7 @@ from __future__ import annotations
 import discord
 
 from database import AggregateStats, PlayerStats, compute_kdr
+from . import theme
 
 
 def _mention(discord_id: str | None, fallback: str) -> str:
@@ -72,32 +73,56 @@ def build_match_embed(
                          f"to read {len(dropped)}**. The stats below are "
                          f"incomplete — `/undo` and re-upload a sharper, "
                          f"uncropped screenshot to fix it."),
-            color=discord.Color.orange(),
+            color=theme.ORANGE,
         )
     else:
         embed = discord.Embed(
             title="✅ Match Recorded",
             description=f"Parsed **{len(entries)}** player(s).",
-            color=discord.Color.green(),
+            color=theme.GREEN,
         )
 
-    for entry in entries:
+    # Best performers first for a nicer glance at the board
+    ordered = sorted(
+        entries,
+        key=lambda e: (-int(e.get("kills", 0)), int(e.get("deaths", 0))),
+    )
+    medals = {0: "🥇", 1: "🥈", 2: "🥉"}
+    for i, entry in enumerate(ordered):
         username = entry["username"]
         m_k, m_d = int(entry["kills"]), int(entry["deaths"])
         stats = totals.get(username.lower())
         mention = _mention(stats.discord_id if stats else None, username)
+        match_kdr = compute_kdr(m_k, m_d)
 
         if stats is not None:
             value = (
                 f"{mention}\n"
-                f"This match: **{m_k}** K / **{m_d}** D\n"
-                f"Total: **{stats.kills}** K / **{stats.deaths}** D "
-                f"(KDR **{stats.kdr:.2f}**, {stats.matches} matches)"
+                f"Match  `{m_k}`K / `{m_d}`D  ·  `{match_kdr:.2f}`\n"
+                f"Total  **{stats.kills}**K / **{stats.deaths}**D  ·  "
+                f"**{stats.kdr:.2f}** KDR · {stats.matches}m"
             )
-        else:  # extremely unlikely, but never crash the reply
-            value = (f"{mention}\nThis match: **{m_k}** K / **{m_d}** D\n"
-                     f"KDR **{compute_kdr(m_k, m_d):.2f}**")
-        embed.add_field(name=username, value=value, inline=False)
+        else:
+            value = (
+                f"{mention}\n"
+                f"Match  `{m_k}`K / `{m_d}`D  ·  `{match_kdr:.2f}`"
+            )
+        rank = medals.get(i, f"`#{i+1}`")
+        embed.add_field(name=f"{rank}  {username}", value=value, inline=False)
+
+    # Hint mods to link unlinked names from this board
+    unlinked = [
+        e["username"] for e in ordered
+        if not (totals.get(e["username"].lower()) and totals[e["username"].lower()].discord_id)
+    ]
+    if unlinked:
+        shown = ", ".join(f"**{n}**" for n in unlinked[:8])
+        more = f" +{len(unlinked) - 8} more" if len(unlinked) > 8 else ""
+        embed.add_field(
+            name="🔗 Unlinked",
+            value=f"{shown}{more}\n-# A mod can `/link add` these so they rank on the leaderboard.",
+            inline=False,
+        )
 
     if dropped:
         from ocr import DROP_REASONS
@@ -111,26 +136,34 @@ def build_match_embed(
         embed.add_field(name=f"⚠️ {len(dropped)} row(s) not recorded",
                         value="\n".join(lines), inline=False)
 
-    footer = f"Submitted by {submitter.display_name}"
-    if submission_id is not None:
-        footer = f"Submission #{submission_id} • " + footer
-    embed.set_footer(text=footer)
-    return embed
+    extra = f"#{submission_id} · " if submission_id is not None else ""
+    return theme.stamp(embed, text=f"{extra}by {submitter.display_name}")
 
 
-def build_player_embed(player: PlayerStats) -> discord.Embed:
+def build_player_embed(
+    player: PlayerStats, *, rank: int | None = None
+) -> discord.Embed:
     """Embed for the /player lookup command."""
     mention = _mention(player.discord_id, player.display_name)
+    title = f"🎯  {player.display_name}"
+    if rank is not None:
+        title = f"🎯  {player.display_name}  ·  #{rank}"
     embed = discord.Embed(
-        title=f"🎯 {player.display_name}",
+        title=title,
         description=mention,
-        color=discord.Color.blurple(),
+        color=theme.BLURPLE,
     )
-    embed.add_field(name="Kills", value=str(player.kills))
-    embed.add_field(name="Deaths", value=str(player.deaths))
-    embed.add_field(name="KDR", value=f"{player.kdr:.2f}")
-    embed.add_field(name="Matches", value=str(player.matches))
-    return embed
+    embed.add_field(name="Kills", value=f"**{player.kills:,}**", inline=True)
+    embed.add_field(name="Deaths", value=f"**{player.deaths:,}**", inline=True)
+    embed.add_field(name="KDR", value=f"**{player.kdr:.2f}**", inline=True)
+    embed.add_field(name="Matches", value=f"**{player.matches:,}**", inline=True)
+    if rank is not None:
+        embed.add_field(
+            name="Leaderboard",
+            value=f"**#{rank}** among linked players (by KDR)",
+            inline=False,
+        )
+    return theme.stamp(embed)
 
 
 def _account_lines(accounts: list[PlayerStats]) -> str:
@@ -155,22 +188,31 @@ def _account_lines(accounts: list[PlayerStats]) -> str:
 
 
 def build_aggregate_embed(
-    target: discord.abc.User, agg: AggregateStats
+    target: discord.abc.User, agg: AggregateStats, *, rank: int | None = None
 ) -> discord.Embed:
     """Embed for one Discord user's stats summed across their linked accounts."""
+    title = f"🎯  {target.display_name}"
+    if rank is not None:
+        title += f"  ·  #{rank}"
     embed = discord.Embed(
-        title=f"🎯 {target.display_name}",
+        title=title,
         description=(f"{target.mention} — combined across "
                      f"**{len(agg.accounts)}** linked accounts"),
-        color=discord.Color.blurple(),
+        color=theme.BLURPLE,
     )
-    embed.add_field(name="Kills", value=str(agg.kills))
-    embed.add_field(name="Deaths", value=str(agg.deaths))
-    embed.add_field(name="KDR", value=f"{agg.kdr:.2f}")
-    embed.add_field(name="Matches", value=str(agg.matches))
+    embed.add_field(name="Kills", value=f"**{agg.kills:,}**", inline=True)
+    embed.add_field(name="Deaths", value=f"**{agg.deaths:,}**", inline=True)
+    embed.add_field(name="KDR", value=f"**{agg.kdr:.2f}**", inline=True)
+    embed.add_field(name="Matches", value=f"**{agg.matches:,}**", inline=True)
     embed.add_field(name="Accounts", value=_account_lines(agg.accounts),
                     inline=False)
-    return embed
+    if rank is not None:
+        embed.add_field(
+            name="Leaderboard",
+            value=f"**#{rank}** among linked players (by KDR)",
+            inline=False,
+        )
+    return theme.stamp(embed)
 
 
 def _chunk_lines(lines: list[str], limit: int = 1000) -> list[list[str]]:
@@ -202,7 +244,7 @@ def build_players_embed(
     Sorted alphabetically on purpose: OCR misreads of one name land next to
     each other ("Asto" beside "Astro"), which is what makes them easy to spot.
     """
-    embed = discord.Embed(color=discord.Color.blurple())
+    embed = discord.Embed(color=theme.BLURPLE)
     if not players:
         embed.title = "📋 Registered players"
         embed.description = (f"No usernames match **{search}**."
@@ -241,7 +283,7 @@ def build_players_embed(
 
 def build_duplicates_embed(report, limit: int = 10) -> discord.Embed:
     """Embed for /duplicates — suspected OCR splits, worst offender first."""
-    embed = discord.Embed(color=discord.Color.orange())
+    embed = discord.Embed(color=theme.ORANGE)
 
     if not report.suspects:
         embed.title = "🔍 No likely splits found"
@@ -292,7 +334,7 @@ def build_leaderboard_embed(page, title: str) -> discord.Embed:
     stats summed. Mentions inside an embed render as names without pinging.
     Unlinked accounts don't appear at all — see ``LeaderboardPage``.
     """
-    embed = discord.Embed(title=f"🏆 {title}", color=discord.Color.gold())
+    embed = discord.Embed(title=f"🏆  {title}", color=theme.GOLD)
 
     if not page.entries:
         # Distinguish "nobody is linked" from "nothing recorded" — otherwise an
@@ -334,6 +376,7 @@ def build_leaderboard_embed(page, title: str) -> discord.Embed:
         footer += (f" {page.unlinked_held_back} unlinked account(s) not shown "
                    f"— /link add to include them.")
     embed.set_footer(text=footer)
+    embed.timestamp = discord.utils.utcnow()
     return embed
 
 

@@ -20,6 +20,7 @@ class ExportCog(commands.Cog):
         name="export",
         description="Export all player stats as a CSV file.",
     )
+    @app_commands.checks.cooldown(1, 30.0)
     async def export(self, interaction: discord.Interaction) -> None:
         await interaction.response.defer(thinking=True)
 
